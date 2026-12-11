@@ -18,7 +18,7 @@
 # Run from the project root:
 #   Rscript scripts/gp_summary_figure.R
 #
-# Edited: 05/19/2026
+# Edited: 12/11/2026 (robust metadata date parsing)
 # ──────────────────────────────────────────────────────────────────────────
 
 suppressPackageStartupMessages({
@@ -38,7 +38,7 @@ suppressPackageStartupMessages({
 # ============================================================
 run_all_samples <- FALSE
 samples <- c(
-  "Bolinopsis_D1339bw9_wproti_040826"
+  "Bolinopsis_D1539ss3_120926"
 )
 
 # ============================================================
@@ -210,6 +210,40 @@ compute_pt_limits <- function(gpdata)
 # METADATA FORMATTING
 # ============================================================
 
+# Parse a metadata date however it arrives from the spreadsheet, so the
+# script does not depend on how Excel / Google Sheets / LibreOffice exported it:
+#   - real dates (Date / POSIXct)          -> used as-is
+#   - Excel serial numbers (e.g. 46365)    -> days since 1899-12-30
+#   - text: ISO (2026-04-07), US (4/7/26, 4/7/2026), or day-first (07/04/2026)
+# Text like 03/04/2026 is ambiguous; it is read month-first (US) and a warning
+# is raised. Unparseable values return NA (shown as "unknown") instead of erroring.
+parse_meta_date <- function(x, field = "date") {
+  if (length(x) == 0 || is.null(x)) return(as.Date(NA))
+  if (inherits(x, c("Date", "POSIXt"))) return(as.Date(x))
+  if (is.numeric(x)) return(as.Date(x, origin = "1899-12-30"))
+  s <- trimws(as.character(x))
+  if (is.na(s) || s == "") return(as.Date(NA))
+  if (grepl("^\\d{5}(\\.\\d+)?$", s))
+    return(as.Date(floor(as.numeric(s)), origin = "1899-12-30"))
+  if (grepl("^\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}", s))
+    return(as.Date(suppressWarnings(ymd(substr(s, 1, 10)))))
+  us <- suppressWarnings(as.Date(mdy(s)))
+  eu <- suppressWarnings(as.Date(dmy(s)))
+  if (!is.na(us) && !is.na(eu) && us != eu)
+    warning("Ambiguous ", field, " '", s, "': reading as month/day (",
+            format(us, "%m/%d/%Y"), "). Use YYYY-MM-DD in the sheet to avoid this.",
+            call. = FALSE)
+  out <- if (!is.na(us)) us else eu
+  if (is.na(out))
+    warning("Could not parse ", field, " '", s, "' — showing as unknown.", call. = FALSE)
+  out
+}
+
+format_meta_date <- function(x, field = "date") {
+  d <- parse_meta_date(x, field)
+  if (is.na(d)) "unknown" else format(d, "%m/%d/%Y")
+}
+
 format_depth_temp <- function(depth_fig, depth, temp) {
   if (is.na(depth_fig) || depth_fig == "")
     return(list(depth_str = paste0(depth, "m"), temp_str = paste0(temp, "ºC")))
@@ -240,8 +274,8 @@ format_gp_calc <- function() {
 make_header_panel <- function(meta_row) {
   species   <- meta_row$species
   sample_no <- meta_row$sample_no
-  exp_date  <- format(as.Date(meta_row$exp_date), "%m/%d/%Y")
-  col_date  <- format(as.Date(meta_row$col_date), "%m/%d/%Y")
+  exp_date  <- format_meta_date(meta_row$exp_date, "exp_date")
+  col_date  <- format_meta_date(meta_row$col_date, "col_date")
   col_loc   <- meta_row$col_loc
   type_str  <- meta_row$type
   dt        <- format_depth_temp(meta_row$depth_fig, meta_row$depth, meta_row$temp)
