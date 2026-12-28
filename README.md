@@ -30,10 +30,11 @@ e.g., to run `cubette-mini.py` type `./cubette-mini.py` in the terminal from wit
 - **`utils/statematrix_laurdan_2ex.py`**: Generates a pressure/temperature state matrix for C-Laurdan GP measurements across a broad range (0-500 bar, 3-28 °C).
 - **`utils/statematrix_laurdan_cold.py`**: Generates a state matrix optimised for cold C-Laurdan GP measurements (0-500 bar, 0.5-10 °C).
 
-### R analysis scripts
-- **`gp_cubette.R`**: Primary analysis script: computes C-Laurdan Generalized Polarization (GP) from raw spectra and generates GP-over-time and GP landscape plots.
-- **`gp_species_compare.R`**: Compares GP values across multiple samples and species with cross-species line plots.
+### R analysis scripts (in `plotting_scripts/`)
+- **`gp_cubette.R`**: Primary analysis script: computes C-Laurdan Generalized Polarization (GP) from raw spectra, generates GP-over-time and GP landscape plots, and exports the GP interpolated at each experiment's native pressure and temperature.
+- **`gp_species_compare.R`**: Plots GP at native conditions against native pressure and native temperature across species, with optional cold-only and shallow-only subsets.
 - **`gp_summary_figure.R`**: Assembles a per-experiment summary PDF combining metadata, GP landscape, GP over time, and emission spectra panels.
+- **`build_gp_explorer.R`**: Builds an interactive HTML page summarizing all experiments, with a species comparison view and one view per experiment.
 - **`spectrum_golayfilt.R`**: Diagnostic tool for inspecting individual spectra and comparing GP calculation methods.
 
 ---
@@ -153,7 +154,7 @@ See octopode [spectackler](https://github.com/octopode/spectackler).
 
 ## R plotting and analysis scripts ##
 
-These scripts process the `.tsv` spectral data collected by `cubette-mini.py` and compute **C-Laurdan Generalized Polarization (GP)** — a fluorescence metric for membrane lipid order — across pressure and temperature conditions. Run all scripts from the project root directory (e.g., `Rscript gp_cubette.R`).
+These scripts process the `.tsv` spectral data collected by `cubette-mini.py` and compute **C-Laurdan Generalized Polarization (GP)** — a fluorescence metric for membrane lipid order — across pressure and temperature conditions. Run all scripts from the project root directory (e.g., `Rscript plotting_scripts/gp_cubette.R`).
 
 ### Directory organization ###
 
@@ -173,7 +174,8 @@ spectackler2/
 │
 ├── results/                             ← created by gp_cubette.R
 │   └── sg_band/                         ← one subfolder per GP_method
-│       └── <sample_name>_GP_values_sg_band.csv
+│       ├── <sample_name>_GP_values_sg_band.csv   ← GP per spectrum
+│       └── native_GP_sg_band.csv    ← GP at native P/T, one row per experiment
 │
 └── figures/                             ← created by the plotting scripts
     ├── gp_over_time/                    ← gp_cubette.R (plot_over_time)
@@ -182,17 +184,20 @@ spectackler2/
     │   └── <sample_name>_lgp_landscape_<method_tag>.pdf / .gif
     ├── summary/                         ← gp_summary_figure.R
     │   └── <sample_name>_summary_sg_band.pdf
-    ├── gp_compare/                      ← gp_species_compare.R
-    │   ├── <prefix>_GPvsPress_allT.pdf
-    │   ├── <prefix>_GPvsTemp_allP.pdf
-    │   └── treatments/
-    │       └── <species>_GPvsPress_allT.pdf  ...
+    ├── gp_explorer.html                 ← build_gp_explorer.R
+    ├── gp_compare/                      ← gp_species_compare.R (<set> = all or a group name)
+    │   ├── nativeGP_<set>_vsPress_<tag>.pdf
+    │   ├── nativeGP_<set>_vsPress_cold_<tag>.pdf
+    │   ├── nativeGP_<set>_vsTemp_<tag>.pdf
+    │   └── nativeGP_<set>_vsTemp_shallow_<tag>.pdf
     └── spectra/                         ← spectrum_golayfilt.R
         ├── <sample_name>_diagnostic.pdf
         ├── all_spectra/                 ← when plot_all_steps = TRUE
         └── ln_decomp/                  ← when show_ln_decomposition = TRUE
             └── all_spectra/
 ```
+
+Folders named `old/` and `tests/` inside `data/raw/` are never treated as experiments by `gp_cubette.R` or `build_gp_explorer.R`.
 
 #### Spectrum file naming ####
 
@@ -213,25 +218,28 @@ The blank spectrum must match the pattern `blank_*.tsv` and be placed in the sam
 
 #### Script run order ####
 
-`gp_species_compare.R` and `gp_summary_figure.R` both read the GP CSVs produced by `gp_cubette.R` and will error if those files do not exist. The recommended order is:
+`gp_summary_figure.R`, `gp_species_compare.R`, and `build_gp_explorer.R` all read CSVs produced by `gp_cubette.R`, so it must be run first. The recommended order is:
 
 1. `spectrum_golayfilt.R`: optional diagnostic, can be run on raw data at any time
-2. `gp_cubette.R`: computes GP and writes CSVs and first-pass plots
-3. `gp_summary_figure.R`: per-experiment summary page (requires step 2)
-4. `gp_species_compare.R`: cross-species comparison (requires step 2)
+2. `gp_cubette.R`: computes GP, writes the per-experiment and native-GP CSVs, and makes first-pass plots
+3. `gp_summary_figure.R`: per-experiment summary page (requires the per-experiment CSVs)
+4. `gp_species_compare.R`: cross-species comparison (requires the native-GP CSV)
+5. `build_gp_explorer.R`: interactive HTML summary (requires both)
+
+If `depth` or `temp` changes in the metadata, rerun `gp_cubette.R` for those experiments: native GP is not updated automatically. `gp_species_compare.R` warns when the two disagree.
 
 #### `cubette_metadata.xlsx` ####
 
-Required by `gp_cubette.R` (landscape mode only), `gp_summary_figure.R`, and `gp_species_compare.R`. Each row describes one experiment folder. The expected columns are:
+Required by `gp_summary_figure.R`, `gp_species_compare.R`, and `build_gp_explorer.R`, and by `gp_cubette.R` for the native GP export and the native P/T marker on landscapes. Each row describes one experiment folder. The expected columns are:
 
 | Column | Description |
 |---|---|
 | `file_name` | Experiment folder name in `data/raw/` - must match exactly |
 | `species` | Species name displayed on plots |
 | `sample_no` | Sample identifier (e.g., `D1339bw9`) |
-| `group` | Functional group (`lobate`, `beroid`, `cydippid`, etc.) |
-| `color` | Hex color code for this sample's line/points (e.g., `#1b9e77`); leave blank to auto-assign |
-| `treat` | Treatment applied: `none`, `Protease inhibitor`, or `ProK` |
+| `group` | Functional group (`lobate`, `beroid`, `cydippid`, `platyctene`, `weirdo`) |
+| `color` | Hex color code for this sample (e.g., `#1b9e77`); not used by the current native GP plots, which colour points by temperature or pressure |
+| `treat` | Treatment applied: `none`, `Protease inhibitor`, or `ProK`; shown in the summary figure header, but not used to filter the native GP plots |
 | `depth` | Collection depth in meters (used to compute native pressure as `depth × 0.1006 + 1.013` bar) |
 | `temp` | Collection temperature in °C |
 | `depth_fig` | Depth label for figures; use a number, `surface`, or `MBA` (cultured) |
@@ -239,37 +247,55 @@ Required by `gp_cubette.R` (landscape mode only), `gp_summary_figure.R`, and `gp
 | `col_date` | Collection date |
 | `exp_date` | Experiment date |
 | `type` | Tissue type (e.g., `whole animal`, `tissue`) |
-| `text` | Set to `italic` to italicise the species name in the summary figure header |
+| `text` | Set to `italic` to italicise the species name in the summary figure header and HTML explorer |
+| `claurdan` | C-Laurdan details (text, shown in the HTML explorer) |
+| `notes` | Free-text notes (shown in the HTML explorer) |
 
 ### `gp_cubette.R` — Main GP analysis ###
 
-The primary analysis script. Reads raw spectrum files from `data/raw/<sample>/`, optionally subtracts a blank spectrum, computes GP for each measurement, and generates up to two plot types per sample:
+The primary analysis script. Reads raw spectrum files from `data/raw/<sample>/`, optionally subtracts a blank spectrum, computes GP for each measurement, and produces up to three outputs per sample, each switched on or off at the top of the script:
 
 * **GP over time** (`plot_over_time = TRUE`): Line plot of GP vs. elapsed experiment time, colour-coded by temperature and annotated with pressure at each step. Saves a PDF to `figures/gp_over_time/` and a CSV of per-spectrum GP values to `results/<GP_method>/`.
-* **GP landscape** (`plot_landscape = TRUE`): Pressure/temperature contour heatmap of GP, interpolated using multilevel B-spline approximation (MBA). Optionally annotates the species' native collection depth and temperature with an asterisk. Supports a live-mode refresh during a running experiment and can export an animated GIF showing the landscape build up over time.
+* **GP landscape** (`plot_landscape = TRUE`): Pressure/temperature contour heatmap of GP, interpolated using multilevel B-spline approximation (MBA). Optionally annotates the species' native collection depth and temperature with an asterisk. Can also export an animated GIF showing the landscape build up over time (`make_gif = TRUE`).
+* **GP at native conditions** (`export_native_gp = TRUE`): GP interpolated at the animal's native pressure (from collection depth) and temperature, using the same MBA surface as the landscape. Saves one row per experiment, with its metadata, to `results/sg_band/native_GP_sg_band.csv`. Rerunning a sample replaces only that sample's row.
 
-**GP calculation methods** (set via `GP_method`):
-* `sg_band` *(default, recommended)*: Applies a Savitzky–Golay smoothing filter, then computes GP from the trapezoid-integrated band averages in the blue (420–460 nm) and green (470–510 nm) emission windows.
-* `lognormal`: Fits two or three asymmetric log-normal peaks (Siano–Metzler) in wavenumber space and computes GP from the blue vs. green fitted peak area ratio. Higher noise per spectrum; not recommended for routine pipeline use.
+**Native points outside the measured range**: Some native conditions fall outside the P/T grid that was measured (e.g., surface animals at ~1 bar when the lowest pressure step is ~2 bar). The native GP CSV handles these with three columns:
 
-**Batch processing**: Set `run_all_samples <- TRUE` to process every subfolder in `data/raw/`, or list specific folder names in `samples`.
+| Column | Description |
+|---|---|
+| `native_GP` | GP at the native point, or at the nearest edge of the measured range if the native point is outside it |
+| `native_GP_extrap` | GP extrapolated to the true native point (same as `native_GP` when inside the range) |
+| `native_outside_range` | Which axis was out of range (e.g., `P below range`); blank if inside |
+
+**GP calculation method** (`sg_band`): Applies a Savitzky–Golay smoothing filter, then computes GP from the trapezoid-integrated band averages in the blue (420–460 nm) and green (470–510 nm) emission windows. This is the only method in `gp_cubette.R`; log-normal decomposition is available only as a diagnostic in `spectrum_golayfilt.R`.
+
+**Batch processing**: Set `run_all_samples <- TRUE` to process every experiment folder in `data/raw/`, or list specific folder names in `samples`.
 
 ---
 
-### `gp_species_compare.R` — Cross-species GP comparison ###
+### `gp_species_compare.R` — Cross-species native GP comparison ###
 
-Reads pre-computed GP CSVs produced by `gp_cubette.R` and generates comparison plots across multiple samples and species. Requires `gp_cubette.R` to have been run first.
+Plots the GP interpolated at each experiment's native conditions, read from `results/sg_band/native_GP_sg_band.csv`. Requires `gp_cubette.R` to have been run first with `export_native_gp = TRUE`.
 
-Produces two plots per run:
-* **GP vs. Pressure**: GP averaged (or filtered to a fixed temperature) across pressure steps.
-* **GP vs. Temperature**: GP averaged (or filtered to a fixed pressure) across temperature steps.
+Produces two main plots:
+* **Native GP vs. native pressure**: points coloured by native temperature.
+* **Native GP vs. native temperature**: points coloured by native pressure.
 
-Each line represents one sample, coloured by species. A species-coloured asterisk marks each animal's native collection pressure or temperature (from `data/cubette_metadata.xlsx`). Key options:
-* `groups_include`: Restrict plots to one or more functional groups (e.g., `"lobate"`, `"beroid"`, `"cydippid"`), or set to `"all"` to generate both a combined plot and one plot per group.
-* `include_treatments`: When `TRUE`, samples treated with protease inhibitor or ProK are included, with linetype distinguishing treatment from control (treated samples inherit their species' control colour).
-* `avg_mode`: `"all"` averages GP across all temperatures (for the pressure plot) or all pressures (for the temperature plot); `"fixed"` filters to a single target temperature or pressure.
+**Cold and shallow subsets** (`plot_subsets = TRUE`): Deep species also live in cold water, so native pressure and temperature vary together. To help separate the two effects, the script also saves:
+* **GP vs. pressure, cold species only**: native temperature below `cold_temp_max` (default 7.5 °C).
+* **GP vs. temperature, shallow species only**: collection depth below `shallow_depth_max` (default 200 m).
 
-Outputs PDFs to `figures/gp_compare/`. Per-species treatment comparison plots are saved to `figures/gp_compare/treatments/`.
+Key options:
+* `gp_col`: `"native_GP"` (default) or `"native_GP_extrap"`; see the column descriptions above.
+* `point_level`: `"experiment"` plots one point per experiment; `"species"` plots species means with SE error bars. With `"species"`, the cold and shallow cut-offs apply to the species means.
+* `groups_include`, `species_include`: Restrict plots to certain groups or species (e.g., `c("lobate", "beroid")`); `NULL` keeps everything.
+* `plot_by_group`: When `TRUE`, also saves the plots separately for each group.
+* `label_points`: Labels each point with its species name.
+* `mark_outside_range`: When `TRUE`, draws open circles for native points outside the measured P/T range.
+
+All plots from one run share the same axis limits so they can be compared directly. Treated samples are not filtered out or marked, so any that are listed in the metadata and have a native GP value are plotted alongside controls.
+
+Outputs PDFs to `figures/gp_compare/`. The `<tag>` in each file name records the options used, e.g., `nativeGP_all_vsPress_cold_native_GP_exp.pdf` (`exp` = one point per experiment, `spmean` = species means).
 
 ---
 
@@ -284,6 +310,21 @@ Each page contains:
 * **Panel C**: Start and end emission spectra side-by-side, showing raw and SG-smoothed curves with blue and green band regions shaded.
 
 GP and intensity axis scales can each be set to `"global"` (computed from all experiments), `"auto"` (per sample), or fixed manual limits. Outputs PDFs to `figures/summary/`.
+
+---
+
+### `build_gp_explorer.R` — Interactive HTML summary ###
+
+Builds a single HTML page, `figures/gp_explorer.html`, for browsing every experiment that has both a folder in `data/raw/` and a GP CSV. GP is not recalculated; values come from the `gp_cubette.R` CSVs, while the landscape surface and smoothed spectra are regenerated for display.
+
+Use the drop-down menu, the previous/next buttons, or the arrow keys to switch between:
+* **Species comparison**: Native GP vs. native pressure and temperature. Controls switch between clamped and extrapolated GP, experiments and species means, all species and the cold-only (< 7.5 °C) or shallow-only (< 200 m) subsets, and which groups are shown. Hover over a point for its metadata, or click it to open that experiment.
+* **Individual experiments**: Metadata, GP landscape (hover to read the interpolated GP anywhere on the surface), GP over time (hover to highlight that step on the landscape), and start and end emission spectra.
+
+Notes:
+* The script needs the page template `gp_explorer_template.html`, at the path set by `template_file`.
+* The experiment data are embedded in the page, so the HTML file can be shared on its own. Viewing it requires an internet connection to load the Plotly.js plotting library.
+* The page is a snapshot; rerun the script after adding or reprocessing experiments.
 
 ---
 
