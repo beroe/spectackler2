@@ -33,7 +33,7 @@
 # Run from the project root:
 #   Rscript scripts/gp_cubette.R
 #
-# Edited: 12/22/2026
+# Edited: 12/28/2026
 # ──────────────────────────────────────────────────────────────────────────
 
 # Load packages (messages suppressed to keep the console readable)
@@ -69,7 +69,7 @@ export_native_gp <- TRUE    # GP at native P/T -> results/sg_band/native_GP_sg_b
 
 # Which samples to run:
 run_all_samples <- FALSE
-samples         <- c("Cestum_HI260731bw3c2_122126")
+samples         <- c("Evex_HI2608bw5c10_122226")
 raw_data_root   <- "data/raw"
 excluded_dirs   <- c("old", "tests")   # never treated as experiments (old/ = excluded runs; tests/ = bench tests)
 
@@ -466,11 +466,14 @@ contour_plot <- function(gpdata, pt_lims, gp_limits, sample_name, native_pt = NU
     {
       if (!is.null(native_pt))
         geom_shadowtext(
-          data        = data.frame(T_act = native_pt$T,
-                                   P_act = max(native_pt$P, pt_lims$P_min)),
+          data = data.frame(
+            T_act = min(max(native_pt$T, pt_lims$T_min), pt_lims$T_max),
+            P_act = min(max(native_pt$P, pt_lims$P_min), pt_lims$P_max)
+          ),
           aes(T_act, P_act),
           label       = "*", family = "Helvetica", fontface = "bold",
-          size        = 14, colour = "black", bg.colour = "white", bg.r = 0.05,
+          size        = 14, vjust = 0.77, # the asterisk sits in the upper part of text box, so vjust=0.77 puts it on the native point
+          colour      = "black", bg.colour = "white", bg.r = 0.05,
           inherit.aes = FALSE
         )
     } +
@@ -478,7 +481,8 @@ contour_plot <- function(gpdata, pt_lims, gp_limits, sample_name, native_pt = NU
     scale_y_reverse() +
     coord_cartesian(
       xlim = c(pt_lims$T_min, pt_lims$T_max),
-      ylim = c(pt_lims$P_min, pt_lims$P_max)
+      ylim = c(pt_lims$P_min, pt_lims$P_max),
+      clip = "off"   # don't cut the native marker / edge points at the panel border
     ) +
     theme_pubr() +
     theme(
