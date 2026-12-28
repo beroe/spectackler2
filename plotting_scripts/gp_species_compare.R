@@ -1,462 +1,357 @@
 #!/usr/bin/env Rscript
+# Input: results/sg_band/native_GP_sg_band.csv + data/cubette_metadata.xlsx -> Output: figures/gp_compare/<prefix>_<subset>_vsPress[_cold]_<tag>.pdf, figures/gp_compare/<prefix>_<subset>_vsTemp[_shallow]_<tag>.pdf
 
 # ──────────────────────────────────────────────────────────────────────────
-# CROSS-SPECIES GP COMPARISON
+# CROSS-SPECIES NATIVE GP COMPARISON
 #
-# Reads pre-computed GP CSVs from results/<GP_method>/ and plots:
-#   1) GP vs Pressure
-#   2) GP vs Temperature
+# Plots the GP interpolated at each experiment's native pressure/temperature
+# (from gp_cubette.R, export_native_gp = TRUE) against:
+#   1) native pressure    — points coloured by native temperature
+#   2) native temperature — points coloured by native pressure
 #
-# Colors, groups, native P/T, and treatment status from cubette_metadata.xlsx.
-# Native collection P/T marked with a species-colored asterisk (white outline).
+# Every plot from one run (combined + per-group) shares the same x and y
+# limits so they can be compared directly.
+#
+# Optional confound-reducing subsets, as in tmd_analysis.R (deep = cold, so
+# native pressure and temperature co-vary):
+#   GP vs pressure    also plotted for cold species only    (temp  < 7.5 °C)
+#   GP vs temperature also plotted for shallow species only (depth < 200 m)
+#
+# PGLS regressions are planned but not yet implemented —
+# see the placeholder section near the end.
 #
 # Run from the project root:
 #   Rscript scripts/gp_species_compare.R
 #
-# Edited: 08/17/2026
+# Edited: 12/23/2026
 # ──────────────────────────────────────────────────────────────────────────
 
+# Load packages (messages suppressed to keep the console readable)
 suppressPackageStartupMessages({
   library(tidyverse)
   library(readxl)
-  library(shadowtext)
+  library(ggrepel)   # non-overlapping species labels
 })
 
-# Pin dplyr functions that are commonly masked by other packages (e.g. stats::filter)
+# Pin dplyr verbs that other packages commonly mask (e.g. stats::filter)
 filter <- dplyr::filter
 select <- dplyr::select
-
-`%||%` <- function(a, b) if (!is.null(a)) a else b
 
 # ============================================================
 # OPTIONS
 # ============================================================
 
-GP_method   <- "sg_band"
-results_dir <- file.path("results", GP_method)
-meta_file   <- "data/cubette_metadata.xlsx"
-output_dir  <- "figures/gp_compare"
+# Set GP calculation method (currently, sg_band is the only one I'm using),
+# metadata file name, and output directory name.
+GP_method  <- "sg_band"
+native_csv <- file.path("results", GP_method, paste0("native_GP_", GP_method, ".csv"))
+meta_file  <- "data/cubette_metadata.xlsx"
+output_dir <- "figures/gp_compare"
 
-# ── Averaging mode ──────────────────────────────────────────
-# "all"   : P plot averages GP over ALL temperatures per pressure step;
-#           T plot averages GP over ALL pressures per temperature step.
-# "fixed" : P plot filters to data where Temp ≈ target_temp;
-#           T plot filters to data where Press_bar ≈ target_press.
-avg_mode     <- "all"
-target_temp  <- 5      # °C  — used only when avg_mode = "fixed"
-target_press <- 2      # bar — used only when avg_mode = "fixed"
-temp_tol     <- 0.5    # ±°C  tolerance for "fixed" filter
-press_tol    <- 0.5    # ±bar tolerance for "fixed" filter
+# ── Which native GP value to plot ───────────────────────────
+# "native_GP"        : surface value at the native point, clamped to the
+#                      measured P/T grid when the native point lies outside it
+# "native_GP_extrap" : MBA surface extrapolated to the true native point
+gp_col <- "native_GP"
 
-# Bin size for rounding steps to a common grid
-press_round_bar <- 5   # round pressure to nearest N bar
-temp_round_deg  <- 1   # round temperature to nearest N °C
-
-# ── Treatment handling ──────────────────────────────────────
-# FALSE (default): exclude ProK and Protease inhibitor samples.
-# TRUE: include — linetype encodes treatment:
-#         solid          = none (control)
-#         dashed         = Protease inhibitor
-#         dotted         = ProK
-# When TRUE, treated samples automatically inherit the control color
-# for that species (same species, treat = "none"), so lines share a
-# color and differ only in style.
-include_treatments <- FALSE
+# ── One point per experiment or per species ─────────────────
+# "experiment" : one point per experiment (replicate individuals shown separately)
+# "species"    : species means of native P, T and GP; error bars = SE across
+#                experiments (only for species with > 1 experiment).
+point_level <- "experiment"
 
 # ── Group / species filtering ───────────────────────────────
-# NULL: include all groups in one combined plot.
-# Character vector: restrict to those groups e.g., c("lobate","cydippid") or "all"
-# Options:
-# - "lobate"
-# - "beroid"
-# - "cydippid"
-# "all": produce a combined plot AND one plot per group.
-groups_include <- c("all")
+# NULL = no filter. Otherwise a character vector of values to keep.
+# Groups in the metadata: "lobate", "beroid", "cydippid", "weirdo", "platyctene"
+groups_include  <- NULL
+# Species names exactly as in the metadata `species` column, e.g.
+# c("Bolinopsis microptera", "Beroe cucumis")
+species_include <- NULL
 
-# TRUE: save one plot per group in addition to the combined plot.
-# Automatically set to TRUE when groups_include = "all".
-plot_by_group  <- FALSE
+# TRUE: in addition to the combined plot, save one plot per group
+plot_by_group <- TRUE
 
-# ── Experiment filtering ─────────────────────────────────────
-# NULL (default): include all experiments that pass the group/species and
-# treatment filters above.
-# Character vector: restrict to these exact experiments (file_name values,
-# i.e. the CSV file prefixes in results/<GP_method>/), e.g.
-experiments_include <- c("AmberLobate_D1492d6_072026",
-                         "Bathocyroe_V4573d3_040726",
-                         "Bolinopsis_V4573d5_040626",
-                         "Llyria_D1442d4_041726",
-                         "Hcal_MBAC1_040326",
-                         "GoldCydip_D1451d2_041526",
-                         "Redcydip_D1369d10_041326",
-                         "GoldCydip_D1451d2_041526",
-                         "Beroe_MB250428bw13_041026",
-                         "Beroeabyss_V4572ss11_040926")
-# Combines with groups_include / include_treatments as an intersection —
-# an experiment must pass ALL filters to be plotted.
-#experiments_include <- NULL
+# ── Confound-reducing subsets (as in tmd_analysis.R) ────────
+# Native depth and temperature co-vary (deep species are cold), so TRUE also
+# saves, for the combined plot and each group plot:
+#   GP vs pressure    restricted to cold species    (native temp  < cold_temp_max)
+#     -> removes warm surface species, isolating the pressure effect
+#   GP vs temperature restricted to shallow species (native depth < shallow_depth_max)
+#     -> removes deep species that are uniformly cold, isolating the temperature effect
+# With point_level = "species", the cut-offs apply to the species-mean temp/depth.
+plot_subsets      <- TRUE
+cold_temp_max     <- 7.5   # °C
+shallow_depth_max <- 200   # m (metadata depth; MBA-cultured animals have depth 0)
+
+# ── Points and labels ───────────────────────────────────────
+label_points        <- TRUE   # label each point with its species name
+label_size          <- 2.7    # label text size (mm)
+mark_outside_range  <- FALSE   # open circle where the native point was outside the measured P/T grid
+
+# ── Axis / colour limits ────────────────────────────────────
+# NULL = computed once from all plotted data (after filtering, all groups), so
+# the combined and per-group plots share identical axes. Set c(min, max) to fix.
+GP_ylim    <- NULL            # e.g. c(-0.55, 0)
+press_xlim <- NULL            # bar, e.g. c(0, 400)
+temp_xlim  <- NULL            # °C,  e.g. c(0, 30)
+
+# Colour-scale limits (fixed so colours mean the same thing in every plot)
+temp_col_lim  <- c(0, 30)     # °C
+press_col_lim <- c(0, 400)    # bar (~0-4000 m)
 
 # ── Output ──────────────────────────────────────────────────
-output_prefix <- "all_ctenopalooza"
-
-# ── GP y-axis limits ────────────────────────────────────────
-# NULL (default): computed automatically (see "GLOBAL Y-AXIS LIMITS" below)
-# from the full filtered dataset across ALL groups, so "all", "lobate",
-# "beroid", and "cydippid" plots always share the same y-axis range and
-# stay directly comparable. Set manually to override.
-GP_ylim <- NULL
-# GP_ylim <- c(-0.7, 0.1)
-
-# Fallback colors for samples with NA in the metadata color column
-fallback_palette <- c("#1b9e77", "#d95f02", "#7570b3", "#e7298a",
-                      "#66a61e", "#e6ab02", "#a6761d", "#666666")
+output_prefix <- "nativeGP"
+plot_width    <- 8.5
+plot_height   <- 6.5
 
 # ============================================================
-# LOAD METADATA
+# LOAD AND CHECK DATA
 # ============================================================
+# Read the native-GP table written by gp_cubette.R, take species/group labels
+# from the CURRENT metadata, and warn if the metadata depth/temp have changed
+# since native GP was computed (native GP would then be at the wrong point).
 
-meta <- read_excel(meta_file) %>%
-  mutate(
-    Press_bar_native = depth * 0.1006 + 1.013,
-    Temp_native      = temp,
-    treat            = trimws(treat)
-  )
+if (!file.exists(native_csv))
+  stop("Native GP table not found: ", native_csv,
+       "\n  Run gp_cubette.R with export_native_gp = TRUE first.")
 
-# For treated samples, override color with their species' control color
-# so treated and control lines share a hue — only linetype distinguishes them.
-control_colors <- meta %>%
-  filter(treat == "none") %>%
-  group_by(species) %>%
-  slice(1) %>%
-  ungroup() %>%
-  select(species, control_color = color)
+native <- read_csv(native_csv, show_col_types = FALSE)
+meta   <- read_excel(meta_file)
 
-meta <- meta %>%
-  left_join(control_colors, by = "species") %>%
-  mutate(color = if_else(treat != "none" & !is.na(control_color),
-                         control_color, color)) %>%
-  select(-control_color)
+if (!gp_col %in% names(native))
+  stop("gp_col = '", gp_col, "' is not a column of ", native_csv)
 
-# Assign fallback colors to any remaining NA entries
-na_rows <- which(is.na(meta$color))
-if (length(na_rows) > 0) {
-  meta$color[na_rows] <- fallback_palette[
-    ((seq_along(na_rows) - 1) %% length(fallback_palette)) + 1]
-  message("Assigned fallback colors to: ",
-          paste(meta$file_name[na_rows], collapse = ", "))
-}
+# Experiments in the native table that are no longer in the metadata
+stale <- setdiff(native$file_name, meta$file_name)
+if (length(stale) > 0)
+  warning("In native GP table but not in current metadata (dropped): ",
+          paste(stale, collapse = ", "))
 
-# ============================================================
-# LOAD GP CSVs AND JOIN METADATA
-# ============================================================
+# Metadata experiments with no native GP yet (not run, or no raw data)
+not_run <- setdiff(meta$file_name, native$file_name)
+if (length(not_run) > 0)
+  message("In metadata but no native GP yet (not plotted): ",
+          paste(not_run, collapse = ", "))
 
-csv_files <- list.files(results_dir,
-                        pattern = paste0("_GP_values_", GP_method, "\\.csv$"),
-                        full.names = TRUE)
+dat <- native %>%
+  select(file_name, depth_csv = depth, temp_csv = temp, native_P_bar,
+         native_outside_range, GP = all_of(gp_col)) %>%
+  inner_join(meta %>% select(file_name, species, sample_no, group, depth, temp),
+             by = "file_name")
 
-if (length(csv_files) == 0)
-  stop("No GP CSV files found in ", results_dir, " — run gp_cubette.R first")
+# Native conditions edited in the metadata after gp_cubette.R was run?
+changed <- dat %>%
+  filter(abs(depth_csv - depth) > 1e-6 | abs(temp_csv - temp) > 1e-6)
+if (nrow(changed) > 0)
+  warning("Depth/temp in metadata differ from those used for native GP — ",
+          "rerun gp_cubette.R for: ", paste(changed$file_name, collapse = ", "))
 
-message("Found ", length(csv_files), " GP CSV files")
-
-gp_raw <- map_dfr(csv_files, function(f) {
-  fn <- sub(paste0("_GP_values_", GP_method, "\\.csv$"), "", basename(f))
-  read_csv(f, show_col_types = FALSE) %>%
-    mutate(file_name = fn, Press_bar = Press_psi / 14.5038)
-})
-
-gp_all <- gp_raw %>%
-  left_join(
-    meta %>% select(file_name, species, sample_no, group, color, treat,
-                    Press_bar_native, Temp_native, depth_fig),
-    by = "file_name"
-  ) %>%
+dat <- dat %>%
+  transmute(file_name, species, sample_no, group,
+            native_P = native_P_bar,
+            native_T = temp_csv,
+            depth    = depth_csv,
+            GP,
+            outside  = !is.na(native_outside_range)) %>%
   filter(is.finite(GP))
 
-unmatched <- setdiff(unique(gp_raw$file_name), meta$file_name)
-if (length(unmatched) > 0)
-  warning("CSVs not found in metadata (skipped): ",
-          paste(unmatched, collapse = ", "))
+# ============================================================
+# FILTER: groups and species
+# ============================================================
+# Apply groups_include / species_include and report anything requested that
+# isn't in the data (usually a typo).
+
+if (!is.null(groups_include)) {
+  miss <- setdiff(groups_include, dat$group)
+  if (length(miss)) warning("groups_include not found: ", paste(miss, collapse = ", "))
+  dat <- dat %>% filter(group %in% groups_include)
+}
+if (!is.null(species_include)) {
+  miss <- setdiff(species_include, dat$species)
+  if (length(miss)) warning("species_include not found: ", paste(miss, collapse = ", "))
+  dat <- dat %>% filter(species %in% species_include)
+}
+if (nrow(dat) == 0) stop("No data left after filtering — check groups_include / species_include")
 
 # ============================================================
-# FILTER: treatments and groups
+# EXPERIMENT -> SPECIES MEANS (optional)
 # ============================================================
+# With point_level = "species", collapse replicate experiments of a species
+# into one point (means of native P, T, GP; SE of GP across experiments).
 
-if (!include_treatments) {
-  n_before <- nrow(gp_all)
-  gp_all   <- gp_all %>% filter(treat == "none")
-  dropped  <- n_before - nrow(gp_all)
-  if (dropped > 0) message("Excluded ", dropped, " rows with treatments (set include_treatments = TRUE to keep)")
-}
-
-if (!is.null(experiments_include)) {
-  n_before <- nrow(gp_all)
-  gp_all   <- gp_all %>% filter(file_name %in% experiments_include)
-  dropped  <- n_before - nrow(gp_all)
-  if (dropped > 0) message("Excluded ", dropped, " rows not in experiments_include")
-  missing_exp <- setdiff(experiments_include, unique(gp_all$file_name))
-  if (length(missing_exp) > 0)
-    warning("experiments_include entries not found in data: ",
-            paste(missing_exp, collapse = ", "))
-}
-
-# Keep a group-unfiltered copy for per-species treatment plots and for
-# computing global y-axis limits (still respects treatment/experiment filters)
-gp_all_ungrouped <- gp_all
-
-if (!is.null(groups_include) && !identical(groups_include, "all")) {
-  gp_all <- gp_all %>% filter(group %in% groups_include)
-}
-
-if (nrow(gp_all) == 0)
-  stop("No data remains after filtering — check groups_include / experiments_include / include_treatments")
-
-# ============================================================
-# SUMMARISE HELPERS
-# ============================================================
-
-summarise_for_axis <- function(data, axis = c("pressure", "temperature")) {
-  axis <- match.arg(axis)
-  
-  if (axis == "pressure") {
-    if (avg_mode == "fixed")
-      data <- data %>% filter(abs(Temp - target_temp) <= temp_tol)
-    data %>%
-      mutate(x_step = round(Press_bar / press_round_bar) * press_round_bar) %>%
-      group_by(file_name, species, sample_no, group, color, treat,
-               Press_bar_native, Temp_native, depth_fig, x_step) %>%
-      summarise(GP_mean = mean(GP, na.rm = TRUE),
-                GP_sd   = sd(GP,   na.rm = TRUE),
-                n       = sum(is.finite(GP)), .groups = "drop") %>%
-      mutate(GP_se = GP_sd / sqrt(pmax(n, 1)))
-    
-  } else {
-    if (avg_mode == "fixed")
-      data <- data %>% filter(abs(Press_bar - target_press) <= press_tol)
-    data %>%
-      mutate(x_step = round(Temp / temp_round_deg) * temp_round_deg) %>%
-      group_by(file_name, species, sample_no, group, color, treat,
-               Press_bar_native, Temp_native, depth_fig, x_step) %>%
-      summarise(GP_mean = mean(GP, na.rm = TRUE),
-                GP_sd   = sd(GP,   na.rm = TRUE),
-                n       = sum(is.finite(GP)), .groups = "drop") %>%
-      mutate(GP_se = GP_sd / sqrt(pmax(n, 1)))
-  }
-}
-
-native_marker_df <- function(summary_df, axis = c("pressure", "temperature")) {
-  axis       <- match.arg(axis)
-  native_col <- if (axis == "pressure") "Press_bar_native" else "Temp_native"
-  
-  summary_df %>%
-    filter(!is.na(.data[[native_col]])) %>%
-    group_by(file_name, species, sample_no, group, color, treat,
-             Press_bar_native, Temp_native, depth_fig) %>%
+if (point_level == "species") {
+  plot_dat <- dat %>%
+    group_by(species, group) %>%
     summarise(
-      x_native = first(.data[[native_col]]),
-      GP_mean  = approx(x_step, GP_mean,
-                        xout = first(.data[[native_col]]),
-                        rule = 2)$y,
+      n        = n(),
+      GP_se    = if (n() > 1) sd(GP) / sqrt(n()) else NA_real_,
+      GP       = mean(GP),
+      native_P = mean(native_P),
+      native_T = mean(native_T),
+      depth    = mean(depth),
+      outside  = any(outside),
       .groups  = "drop"
     )
+  level_tag <- "spmean"
+} else if (point_level == "experiment") {
+  plot_dat  <- dat %>% mutate(n = 1L, GP_se = NA_real_)
+  level_tag <- "exp"
+} else {
+  stop("point_level must be 'experiment' or 'species'")
 }
 
+message(nrow(plot_dat), " points (", point_level, " level), ",
+        n_distinct(plot_dat$species), " species, using ", gp_col)
+
 # ============================================================
-# GLOBAL Y-AXIS LIMITS
+# SHARED AXIS LIMITS
 # ============================================================
-# Computed once from the full filtered dataset (gp_all_ungrouped: all
-# groups, after treatment/experiment filtering) so every plot — "all",
-# a single group, or any groups_include subset — shares the same y-axis
-# range and stays visually comparable. Skipped if GP_ylim was set manually
-# above.
+# Computed once from ALL plotted points (including error bars) so the
+# combined plot and every per-group plot use identical axes.
+
+pad_range <- function(x, frac = 0.05) {
+  r <- range(x, na.rm = TRUE)
+  r + c(-1, 1) * diff(r) * frac
+}
 
 if (is.null(GP_ylim)) {
-  s_press_global <- summarise_for_axis(gp_all_ungrouped, "pressure")
-  s_temp_global  <- summarise_for_axis(gp_all_ungrouped, "temperature")
-  
-  gp_range <- bind_rows(
-    s_press_global %>% transmute(lo = GP_mean - GP_se, hi = GP_mean + GP_se),
-    s_temp_global  %>% transmute(lo = GP_mean - GP_se, hi = GP_mean + GP_se)
-  ) %>%
-    summarise(lo = min(lo, na.rm = TRUE), hi = max(hi, na.rm = TRUE))
-  
-  GP_ylim <- c(gp_range$lo, gp_range$hi)
-  message("Global GP y-axis limits: [", round(GP_ylim[1], 3), ", ",
-          round(GP_ylim[2], 3), "]")
+  GP_ylim <- pad_range(c(plot_dat$GP,
+                         plot_dat$GP - coalesce(plot_dat$GP_se, 0),
+                         plot_dat$GP + coalesce(plot_dat$GP_se, 0)))
 }
+if (is.null(press_xlim)) press_xlim <- c(0, max(plot_dat$native_P) * 1.05)
+if (is.null(temp_xlim))  temp_xlim  <- c(0, max(plot_dat$native_T) * 1.05)
+
+message("Shared limits — GP: [", paste(round(GP_ylim, 3), collapse = ", "),
+        "], pressure: [", paste(round(press_xlim, 1), collapse = ", "),
+        "] bar, temperature: [", paste(round(temp_xlim, 1), collapse = ", "), "] °C")
 
 # ============================================================
 # PLOT HELPER
 # ============================================================
+# One scatter plot of native GP vs native P or T. Colour = the other native
+# variable; open circles = native point outside the measured grid; optional
+# SE bars (species means) and species labels.
 
-ltype_map <- c("none"                = "solid",
-               "Protease inhibitor"  = "dashed",
-               "ProK"                = "dotted")
+gp_label <- if (gp_col == "native_GP") "native Laurdan GP" else "native Laurdan GP (extrapolated)"
 
-make_plot <- function(summary_df, axis = c("pressure", "temperature"),
-                      title_str = NULL) {
-  axis      <- match.arg(axis)
-  xlab      <- if (axis == "pressure") "Pressure (bar)" else "Temperature (°C)"
-  eb_w      <- if (axis == "pressure") press_round_bar * 0.6 else temp_round_deg * 0.8
+make_native_plot <- function(d, axis = c("pressure", "temperature"), title_str) {
+  axis <- match.arg(axis)
   
-  color_map <- setNames(summary_df$color, summary_df$file_name) %>%
-    .[!duplicated(names(.))]
+  if (axis == "pressure") {
+    p <- ggplot(d, aes(x = native_P, y = GP, colour = native_T)) +
+      scale_colour_gradient(low = "darkblue", high = "firebrick2",
+                            limits = temp_col_lim, oob = scales::squish,
+                            name = "native\ntemperature (°C)") +
+      coord_cartesian(xlim = press_xlim, ylim = GP_ylim) +
+      labs(x = "native pressure (bar)")
+  } else {
+    p <- ggplot(d, aes(x = native_T, y = GP, colour = native_P)) +
+      scale_colour_gradient(low = "#66AEDF", high = "#132B43",
+                            limits = press_col_lim, oob = scales::squish,
+                            name = "native\npressure (bar)") +
+      coord_cartesian(xlim = temp_xlim, ylim = GP_ylim) +
+      labs(x = "native temperature (°C)")
+  }
   
-  meta_one <- summary_df[!duplicated(summary_df$file_name), ]
+  if (any(is.finite(d$GP_se)))
+    p <- p + geom_errorbar(data = filter(d, is.finite(GP_se)),
+                           aes(ymin = GP - GP_se, ymax = GP + GP_se),
+                           width = 0, linewidth = 0.6)
   
-  # Legend order: group (alphabetical) then depth shallow → deep
-  meta_ordered  <- meta_one %>% arrange(group, Press_bar_native)
-  ordered_files <- meta_ordered$file_name
+  if (mark_outside_range) {
+    p <- p +
+      geom_point(aes(shape = outside), size = 4, stroke = 1.2) +
+      scale_shape_manual(values = c(`FALSE` = 16, `TRUE` = 1),
+                         labels = c(`FALSE` = "within measured range",
+                                    `TRUE`  = "outside measured range"),
+                         name = NULL, drop = TRUE)
+  } else {
+    p <- p + geom_point(size = 4, stroke = 0)
+  }
   
-  depth_fmt  <- ifelse(grepl("^[0-9]+$", meta_one$depth_fig),
-                       paste0(meta_one$depth_fig, " m"),
-                       meta_one$depth_fig)
-  depth_part <- ifelse(!is.na(meta_one$depth_fig),
-                       paste0(", ", depth_fmt), "")
-  temp_part  <- ifelse(!is.na(meta_one$Temp_native),
-                       paste0(", ", round(meta_one$Temp_native), "°C"), "")
-  label_map <- setNames(
-    paste0(meta_one$species, " (", meta_one$sample_no,
-           depth_part, temp_part, ")"),
-    meta_one$file_name)
+  if (label_points)
+    p <- p + geom_text_repel(aes(label = species), colour = "grey20",
+                             size = label_size, fontface = "italic",
+                             box.padding = 0.4, point.padding = 0.3,
+                             force = 3, max.time = 2, max.iter = 1e5,
+                             max.overlaps = Inf, min.segment.length = 0,
+                             segment.colour = "grey60", seed = 1)
   
-  sub_str <- switch(avg_mode,
-                    fixed = if (axis == "pressure") paste("Temperature:", target_temp, "°C")
-                    else paste("Pressure:", target_press, "bar"),
-                    all   = if (axis == "pressure") "averaged across all temperatures"
-                    else "averaged across all pressures")
-  
-  markers <- native_marker_df(summary_df, axis)
-  
-  p <- ggplot(summary_df,
-              aes(x = x_step, y = GP_mean,
-                  color = file_name, linetype = treat, group = file_name)) +
-    geom_line(linewidth = 1) +
-    geom_point(size = 2.5) +
-    { if (any(is.finite(summary_df$GP_se) & summary_df$GP_se > 0))
-      geom_errorbar(aes(ymin = GP_mean - GP_se, ymax = GP_mean + GP_se),
-                    width = eb_w, alpha = 0.8) } +
-    { if (nrow(markers) > 0)
-      geom_shadowtext(
-        data        = markers,
-        aes(x = x_native, y = GP_mean, colour = file_name),
-        label       = "*",
-        family      = "Helvetica",
-        fontface    = "bold",
-        size        = 14,
-        vjust       = 0.75,
-        bg.colour   = "white",
-        bg.r        = 0.05,
-        show.legend = FALSE,
-        inherit.aes = FALSE
-      )
-    } +
-    scale_color_manual(values = color_map, labels = label_map,
-                       breaks = ordered_files,
-                       name = NULL, drop = TRUE) +
-    scale_linetype_manual(values = ltype_map, name = "Treatment", drop = TRUE) +
-    scale_y_continuous(limits = GP_ylim) +
-    theme_bw() +
-    theme(legend.position = "right",
-          plot.title      = element_text(size = 14, face = "bold"),
-          plot.subtitle   = element_text(size = 12, colour = "grey30"),
-          axis.title      = element_text(size = 14),
-          axis.text       = element_text(size = 12),
-          legend.text     = element_text(size = 8)) +
-    labs(title = title_str, subtitle = sub_str, x = xlab, y = "Laurdan GP")
-  
-  if (!include_treatments) p <- p + guides(linetype = "none")
-  p
+  p +
+    theme_bw(base_size = 14) +
+    theme(axis.title = element_text(size = 16),
+          axis.text  = element_text(size = 13),
+          plot.title = element_text(size = 14, face = "bold")) +
+    labs(y = gp_label, title = title_str)
 }
 
 # ============================================================
 # SAVE HELPER
 # ============================================================
+# Make and save the pressure and temperature plots for one subset of points.
 
-suffix_p <- if (avg_mode == "fixed") paste0("_T", target_temp)  else "_allT"
-suffix_t <- if (avg_mode == "fixed") paste0("_P", target_press) else "_allP"
+file_tag <- paste(gp_col, level_tag, sep = "_")
 
-save_pair <- function(data, prefix, title_label = NULL, out_dir = output_dir) {
-  if (nrow(data) == 0) {
-    message("  No data for '", prefix, "' — skipping"); return(invisible())
-  }
+# Saves one plot; skips (with a message) if the subset has no points
+save_one <- function(d, axis, title_str, file_stub) {
+  if (nrow(d) == 0) { message("  No points for ", file_stub, " — skipping"); return(invisible()) }
+  f <- file.path(output_dir, paste0(output_prefix, "_", file_stub, "_", file_tag, ".pdf"))
+  ggsave(f, make_native_plot(d, axis, title_str),
+         width = plot_width, height = plot_height, dpi = 300)
+  message("  Saved: ", basename(f), " (n = ", nrow(d), ")")
+}
+
+# All-data pressure + temperature plots, plus the cold / shallow subsets
+save_pair <- function(d, subset_name, title_label) {
+  if (nrow(d) == 0) { message("  No data for ", subset_name, " — skipping"); return(invisible()) }
   
-  s_press <- summarise_for_axis(data, "pressure")
-  s_temp  <- summarise_for_axis(data, "temperature")
+  save_one(d, "pressure",    paste0(title_label, ": native GP vs native pressure"),
+           paste0(subset_name, "_vsPress"))
+  save_one(d, "temperature", paste0(title_label, ": native GP vs native temperature"),
+           paste0(subset_name, "_vsTemp"))
   
-  if (nrow(s_press) == 0 && nrow(s_temp) == 0) {
-    message("  No summarised data for '", prefix, "' — skipping"); return(invisible())
-  }
-  
-  dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
-  
-  title_p <- paste0(title_label %||% prefix, " - GP vs Pressure")
-  title_t <- paste0(title_label %||% prefix, " - GP vs Temperature")
-  
-  if (nrow(s_press) > 0) {
-    p1 <- make_plot(s_press, "pressure",     title_p)
-    f1 <- file.path(out_dir, paste0(prefix, "_GPvsPress", suffix_p, ".pdf"))
-    ggsave(f1, p1, width = 9, height = 6, dpi = 300)
-    message("  Saved: ", basename(f1))
-  }
-  if (nrow(s_temp) > 0) {
-    p2 <- make_plot(s_temp,  "temperature",  title_t)
-    f2 <- file.path(out_dir, paste0(prefix, "_GPvsTemp",  suffix_t, ".pdf"))
-    ggsave(f2, p2, width = 9, height = 6, dpi = 300)
-    message("  Saved: ", basename(f2))
+  if (plot_subsets) {
+    save_one(filter(d, native_T < cold_temp_max), "pressure",
+             paste0(title_label, ": native GP vs native pressure (cold only, < ", cold_temp_max, " °C)"),
+             paste0(subset_name, "_vsPress_cold"))
+    save_one(filter(d, depth < shallow_depth_max), "temperature",
+             paste0(title_label, ": native GP vs native temperature (shallow only, < ", shallow_depth_max, " m)"),
+             paste0(subset_name, "_vsTemp_shallow"))
   }
 }
 
 # ============================================================
 # RUN
 # ============================================================
+# Combined plot of everything that passed the filters, then (optionally) one
+# plot per group — all on the shared axes computed above. Subset plots use the
+# same axes as the all-data plots.
 
 dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
 
-message("\nSaving combined comparison plots...")
-effective_prefix <- if (!is.null(groups_include) && !identical(groups_include, "all")) {
-  paste(sort(groups_include), collapse = "_")
-} else {
-  output_prefix
+combined_name  <- if (is.null(groups_include)) "all" else paste(sort(groups_include), collapse = "_")
+combined_title <- if (is.null(groups_include)) "All species" else paste(sort(groups_include), collapse = " + ")
+if (!is.null(species_include)) {
+  combined_name  <- paste0(combined_name, "_selected")
+  combined_title <- paste0(combined_title, " (selected species)")
 }
-effective_title <- if (!is.null(groups_include) && !identical(groups_include, "all")) {
-  paste(sort(groups_include), collapse = " + ")
-} else {
-  "All species"
-}
-save_pair(gp_all, effective_prefix, title_label = effective_title)
 
-do_by_group <- isTRUE(plot_by_group) || identical(groups_include, "all")
-if (do_by_group) {
-  grps <- sort(unique(gp_all$group))
-  grps <- grps[!is.na(grps)]
-  for (grp in grps) {
+message("\nSaving combined plots...")
+save_pair(plot_dat, combined_name, combined_title)
+
+if (plot_by_group) {
+  for (grp in sort(unique(na.omit(plot_dat$group)))) {
     message("Saving group: ", grp)
-    save_pair(gp_all %>% filter(group == grp),
-              prefix      = grp,
-              title_label = grp)
+    save_pair(filter(plot_dat, group == grp), grp, grp)
   }
 }
 
-# Per-species treatment comparison plots (only when include_treatments = TRUE)
-# Uses gp_all_ungrouped so treatment plots are never limited by groups_include.
-if (include_treatments) {
-  species_with_treat <- gp_all_ungrouped %>%
-    group_by(species) %>%
-    filter(n_distinct(treat) > 1) %>%
-    pull(species) %>% unique() %>% sort()
-  
-  if (length(species_with_treat) > 0) {
-    treat_dir <- file.path(output_dir, "treatments")
-    message("\nSaving per-species treatment comparison plots to ", treat_dir, "...")
-    for (sp in species_with_treat) {
-      message("  Species: ", sp)
-      save_pair(gp_all_ungrouped %>% filter(species == sp),
-                prefix      = gsub(" ", "_", sp),
-                title_label = paste0(sp, " - treatment comparison"),
-                out_dir     = treat_dir)
-    }
-  }
-}
+# ============================================================
+# PGLS (planned — not yet implemented)
+# ============================================================
+# Will fit native GP ~ native pressure and native GP ~ native temperature at
+# the species level (point_level = "species") using the phylogenetic tree,
+# and add the fitted lines to the plots above.
 
 message("\nDone.")
